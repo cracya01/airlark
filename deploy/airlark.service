@@ -1,0 +1,16 @@
+[Unit]
+Description=airlark anime release bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=airlark
+WorkingDirectory=/opt/airlark
+ExecStart=/opt/airlark/.venv/bin/python -m airlark -c /etc/airlark/config.toml
+Restart=on-failure
+RestartSec=30
+StateDirectory=airlark
+
+[Install]
+WantedBy=multi-user.target
