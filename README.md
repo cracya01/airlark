@@ -1,73 +1,71 @@
 # airlark
 
-English | [简体中文](README.zh-CN.md)
+追番提醒 Telegram Bot：订阅想看的番，有新的一集时把磁力链接、种子或下载链接发到 Telegram。只推送链接，不负责下载。
 
-A Telegram bot for following seasonal anime. Subscribe to the shows you watch, and when a new episode comes out the bot sends you its magnet link, torrent or download link. It only sends links; it does not download anything.
+## 工作方式
 
-## How it works
+- **订阅**：`/schedule` 列出蜜柑当季番表（按星期一到日），点名字就订阅。`/search 名字` 可以在蜜柑搜索其他番。
+- **要求**：每部番可以用一句话写要求，例如“只要限制解除版”“要 1080p”。中文字幕默认就要，简中、繁中都算。
+- **例行检查**：每天在 `check_times` 设定的时间，抓最近 `lookback_hours` 小时的发布，把订阅列表和所有发布标题一起交给 TypeSafe Jev 判断，再推送命中的条目。同一条资源只推一次；同一集如果有多个版本都符合要求，会全部推送。
+- **补番**：订阅时或在 `/list` 里点“补发已有集数”，拉这部番在蜜柑上的全部发布，交给 Jev 筛选后推送。
+- **季度番表**：每年 1、4、7、10 月的 1 号 10:00 自动发一次番表。
+- **订阅到期**：订阅都按季度算，到季度末（3/31、6/30、9/30、12/31）到期，两季连播的番也一样。季度最后 `season_lead_days`（默认 14）天里订阅的，算到下一季。到期后的第一个 10:05 发提示，附“续订一季”和“现在取消”两个按钮；`renew_grace_days`（默认 7）天内不点续订，就自动取消。
+- **剧场版 / 单集**：蜜柑页面写“总集数：1”的，或者在番表“剧场版”一栏的，推送过一次后自动取消订阅。
+- 取消只是停用，你写的要求还保留着，点“恢复订阅”就能恢复。
 
-- **Subscribing**: `/schedule` lists the current season from Mikan, grouped Monday to Sunday. Tap a title to subscribe. `/search <name>` searches Mikan for other shows.
-- **Requirements**: Each show can have a one-line requirement, such as "uncensored version only" or "1080p". Chinese subtitles are always required; both Simplified and Traditional count.
-- **Routine check**: At each time in `check_times`, the bot fetches releases from the last `lookback_hours` hours and sends your subscriptions together with all release titles to TypeSafe Jev, then pushes the matching ones. Each release is pushed only once. If several versions of the same episode all meet the requirement, all of them are pushed.
-- **Catching up**: When you subscribe, or from "补发已有集数" (send earlier episodes) in `/list`, the bot pulls every release of that show on Mikan, has Jev filter them, and pushes the matches.
-- **Season schedule**: On the 1st of January, April, July and October at 10:00, the bot sends the new season's schedule.
-- **Expiry**: Subscriptions run by quarter and expire at the end of it (3/31, 6/30, 9/30, 12/31). Two-cour shows are treated the same way. A subscription made in the last `season_lead_days` days of a quarter (default 14) counts toward the next quarter. After expiry, a notice goes out at the next 10:05 with two buttons, "续订一季" (renew for a season) and "现在取消" (cancel now). If you do not renew within `renew_grace_days` days (default 7), the subscription is cancelled automatically.
-- **Movies and one-off releases**: A show whose Mikan page says "总集数：1" (1 episode in total), or that is listed in the movie (剧场版) column of the schedule, is unsubscribed automatically after it has been pushed once.
-- Cancelling only deactivates a subscription. Your requirement is kept, and "恢复订阅" (restore subscription) brings it back.
+### 数据源
 
-### Data sources
-
-| Source | URL | Used for |
+| 来源 | 地址 | 用途 |
 |---|---|---|
-| ANi official RSS | `https://api.ani.rip/ani-download.xml` | ANi's Traditional Chinese releases, with direct download links |
-| dmhy anime category RSS | `https://share.dmhy.org/topics/rss/sort_id/2/rss.xml` | Releases from subtitle groups, with magnet links |
-| Mikan Project | Homepage schedule, search, `/RSS/Bangumi?bangumiId=` | Subscribing, and every release of a single show, with magnet links and torrents |
+| ANi 官方 RSS | `https://api.ani.rip/ani-download.xml` | ANi 的繁中版本，提供直接下载链接 |
+| 动漫花园动画分类 RSS | `https://share.dmhy.org/topics/rss/sort_id/2/rss.xml` | 各字幕组的发布，提供磁力链接 |
+| 蜜柑计划 | 首页番表、搜索、`/RSS/Bangumi?bangumiId=` | 订阅入口、单部番的全部发布，提供磁力链接和种子 |
 
-Parsing of Mikan pages follows `bgmi/website/mikan.py` in [BGmi](https://github.com/BGmi/BGmi).
+蜜柑页面的解析参考了 [BGmi](https://github.com/BGmi/BGmi) 的 `bgmi/website/mikan.py`。
 
-### How Jev decides
+### Jev 怎么判断
 
-The state of each request has two parts: the subscription list (title, requirement, and a few sample release titles of the show from Mikan) and the numbered release titles. Each release gets these questions:
+一次请求的 state 包含两部分：订阅列表（番名、要求、这部番在蜜柑上的几条发布标题示例）和编了号的资源标题。每条资源问三个问题：
 
-- `choice`: which subscribed show it belongs to, or `none`
-- `noul`: whether it has Chinese subtitles
-- `noul`: whether it meets a show's requirement. Asked only for shows that have a requirement, with the requirement text written into the question
+- `choice`：属于订阅里的哪一部番，都不是则选 `none`
+- `noul`：是否带中文字幕
+- `noul`：是否符合某部番的要求。只对写了要求的番提问，要求原文直接写在问题里
 
-A release is pushed when it is matched to a show, has Chinese subtitles, and meets that show's requirement (a show without a requirement always counts as met), with both probabilities at or above `noul_threshold`. When there are many releases, they are split into several requests by `jev_batch_size` (number of releases) and `jev_state_char_budget` (characters). See [System One](https://docs.typesafe.ai/api/system-one.md) for the API.
+选中了某部番、有中文字幕，并且符合这部番的要求（没写要求就算符合），两个概率都不低于 `noul_threshold` 时推送。资源太多时，按 `jev_batch_size`（条数）和 `jev_state_char_budget`（字符数）拆成多个请求。接口文档见 [System One](https://docs.typesafe.ai/api/system-one.md)。
 
-## Commands
+## 命令
 
-| Command | What it does |
+| 命令 | 作用 |
 |---|---|
-| `/start` | Show help; if `owner_chat_id` is not set, reply with your chat id |
-| `/schedule` | Current season's schedule; tap a title to subscribe |
-| `/search <name>` | Search Mikan |
-| `/list` | Your subscriptions: set a requirement, send earlier episodes, unsubscribe |
-| `/check` | Run a routine check now |
+| `/start` | 查看帮助；未配置 `owner_chat_id` 时返回你的 chat id |
+| `/schedule` | 当季番表，点名字订阅 |
+| `/search 名字` | 在蜜柑搜番 |
+| `/list` | 我的订阅：写要求、补发已有集数、取消订阅 |
+| `/check` | 立刻做一次例行检查 |
 
-The bot only responds to the chat set in `owner_chat_id`.
+只响应 `owner_chat_id` 对应的会话。
 
-## Deployment (systemd)
+## 部署（systemd）
 
-Requires Python 3.11 or later (it uses `tomllib`).
+需要 Python 3.11 以上，用到了 `tomllib`。
 
 ```bash
 sudo useradd --system --home /opt/airlark --shell /usr/sbin/nologin airlark
 sudo mkdir -p /opt/airlark /etc/airlark
-# Put the contents of this repository in /opt/airlark
+# 把本仓库的内容放到 /opt/airlark
 sudo python3 -m venv /opt/airlark/.venv
 sudo /opt/airlark/.venv/bin/pip install -r /opt/airlark/requirements.txt
-sudo cp /opt/airlark/config.example.toml /etc/airlark/config.toml   # fill in the token and key
+sudo cp /opt/airlark/config.example.toml /etc/airlark/config.toml   # 填 token 和 key
 sudo chown root:airlark /etc/airlark/config.toml && sudo chmod 640 /etc/airlark/config.toml
 sudo cp /opt/airlark/deploy/airlark.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now airlark
 ```
 
-On first start, leave `owner_chat_id` empty, send `/start` to the bot to get your chat id, put it in the config, then run `systemctl restart airlark`.
+首次启动时不填 `owner_chat_id`，给 Bot 发 `/start` 拿到 chat id，填进配置后执行 `systemctl restart airlark`。
 
-The database is at `/var/lib/airlark/airlark.db` by default. systemd creates that directory through `StateDirectory`.
+数据库默认放在 `/var/lib/airlark/airlark.db`，这个目录由 systemd 的 `StateDirectory` 创建。
 
-## Running locally
+## 本地运行
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
