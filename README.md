@@ -45,9 +45,17 @@
 
 只响应 `owner_chat_id` 对应的会话。
 
-## 部署（systemd）
+## 部署
 
-需要 Python 3.11 以上，用到了 `tomllib`。
+需要 Python 3.11 以上，用到了 `tomllib`。Bot 只往外连 Telegram、各数据源和 TypeSafe，不需要开端口，也不需要域名和 HTTPS 证书。
+
+同一个 Bot token 只能跑一份。Telegram 同一时间只把更新交给一个轮询方，两份用同一个 token 会互相打断。
+
+首次启动时不填 `owner_chat_id`，给 Bot 发 `/start` 拿到 chat id，填进配置后重启 Bot。
+
+`python -m airlark` 接受 `-c <配置文件>` 和可选的 `--log-file <路径>`。不加 `--log-file` 时日志输出到 stderr；加了就写到这个文件，满 5 MB 轮转，保留 3 份旧日志。
+
+### Linux（systemd）
 
 ```bash
 sudo useradd --system --home /opt/airlark --shell /usr/sbin/nologin airlark
@@ -61,11 +69,81 @@ sudo cp /opt/airlark/deploy/airlark.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now airlark
 ```
 
-首次启动时不填 `owner_chat_id`，给 Bot 发 `/start` 拿到 chat id，填进配置后执行 `systemctl restart airlark`。
+数据库默认放在 `/var/lib/airlark/airlark.db`，这个目录由 systemd 的 `StateDirectory` 创建。改了配置后执行 `sudo systemctl restart airlark`。看日志：`journalctl -u airlark`。
 
-数据库默认放在 `/var/lib/airlark/airlark.db`，这个目录由 systemd 的 `StateDirectory` 创建。
+### macOS（launchd）
 
-## 本地运行
+[`deploy/io.github.cracya01.airlark.plist`](deploy/io.github.cracya01.airlark.plist) 是一个 launch agent：登录后启动 Bot，崩溃了会自动重启。下面假设仓库放在 `~/airlark`，放在别处的话要改 plist 里的路径。
+
+```bash
+git clone https://github.com/cracya01/airlark.git ~/airlark
+cd ~/airlark
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+
+mkdir -p ~/Library/Application\ Support/airlark
+cp config.example.toml ~/Library/Application\ Support/airlark/config.toml
+chmod 600 ~/Library/Application\ Support/airlark/config.toml
+```
+
+编辑配置：填 token 和 key，把 `db_path` 改成 `"/Users/<你的用户名>/Library/Application Support/airlark/airlark.db"`（默认的 `/var/lib/airlark` 在 macOS 上不存在）。先在前台跑一次确认配置没问题，按 Ctrl-C 停止：
+
+```bash
+.venv/bin/python -m airlark -c ~/Library/Application\ Support/airlark/config.toml
+```
+
+然后安装 launch agent：
+
+```bash
+sed "s|/Users/YOU|$HOME|g" deploy/io.github.cracya01.airlark.plist > ~/Library/LaunchAgents/io.github.cracya01.airlark.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.cracya01.airlark.plist
+```
+
+| 操作 | 命令 |
+|---|---|
+| 重启（改了配置后） | `launchctl kickstart -k gui/$(id -u)/io.github.cracya01.airlark` |
+| 停止并移除 | `launchctl bootout gui/$(id -u)/io.github.cracya01.airlark` |
+| 查看状态 | `launchctl print gui/$(id -u)/io.github.cracya01.airlark` |
+| 日志 | `~/Library/Logs/airlark.log`；启动阶段的错误在 `~/Library/Logs/airlark.stderr.log` |
+
+Bot 只在你登录、Mac 没睡眠时运行。定时检查的时间点如果 Mac 在睡眠，这次检查会跳过，不会补跑；但每次检查都往回看 `lookback_hours`（默认 48）小时，第二天的检查仍然能找到这些资源。也可以随时发 `/check`。
+
+### Windows（任务计划程序）
+
+[`deploy/install-windows-task.ps1`](deploy/install-windows-task.ps1) 会给当前用户注册一个名为 `airlark` 的计划任务：登录时用 `pythonw.exe` 启动 Bot，不弹控制台窗口；之后每 5 分钟再启动一次，Bot 在运行时这些启动会被忽略，所以 Bot 退出了也会在 5 分钟内回来。先从 python.org 装好 Python 3.11 以上，然后在 PowerShell 里执行：
+
+```powershell
+git clone https://github.com/cracya01/airlark.git $HOME\airlark
+cd $HOME\airlark
+py -3 -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+
+mkdir $env:APPDATA\airlark
+copy config.example.toml $env:APPDATA\airlark\config.toml
+notepad $env:APPDATA\airlark\config.toml
+```
+
+配置里填 token 和 key，把 `db_path` 改成用正斜杠的 Windows 路径，例如 `"C:/Users/<你的用户名>/AppData/Roaming/airlark/airlark.db"`。先在前台跑一次确认配置没问题，按 Ctrl-C 停止：
+
+```powershell
+.venv\Scripts\python -m airlark -c $env:APPDATA\airlark\config.toml
+```
+
+然后安装计划任务：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File deploy\install-windows-task.ps1
+```
+
+| 操作 | 命令 |
+|---|---|
+| 重启（改了配置后） | `Stop-ScheduledTask airlark; Start-ScheduledTask airlark` |
+| 停止并移除 | `powershell -ExecutionPolicy Bypass -File deploy\install-windows-task.ps1 -Uninstall` |
+| 查看状态 | `Get-ScheduledTask airlark \| Get-ScheduledTaskInfo` |
+| 日志 | `%LOCALAPPDATA%\airlark\airlark.log` |
+
+`-Config` 和 `-LogFile` 可以改默认路径。和 macOS 一样，Bot 只在你登录、电脑没睡眠时运行，睡眠时错过的检查由第二天的检查补上。
+
+### 前台运行
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt

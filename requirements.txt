@@ -1,3 +1,5 @@
 httpx>=0.27
 beautifulsoup4>=4.12
 python-telegram-bot[job-queue]>=21.6
+# Windows has no system time zone database; zoneinfo falls back to this package
+tzdata; sys_platform == "win32"

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS launchd agent for airlark. Runs while you are logged in and restarts it if it crashes.
+  Replace every /Users/YOU with your home directory (the README shows a sed command for this),
+  then copy to ~/Library/LaunchAgents/.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.github.cracya01.airlark</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/YOU/airlark/.venv/bin/python</string>
+        <string>-m</string>
+        <string>airlark</string>
+        <string>-c</string>
+        <string>/Users/YOU/Library/Application Support/airlark/config.toml</string>
+        <string>--log-file</string>
+        <string>/Users/YOU/Library/Logs/airlark.log</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/YOU/airlark</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- Restart only when it exits with an error, like systemd's Restart=on-failure. -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+
+    <!-- Startup errors (e.g. a bad config) that happen before logging is set up. -->
+    <key>StandardErrorPath</key>
+    <string>/Users/YOU/Library/Logs/airlark.stderr.log</string>
+</dict>
+</plist>
