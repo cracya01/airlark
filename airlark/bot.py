@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
+from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -27,6 +28,24 @@ from .judge import Judge, Match
 
 log = logging.getLogger(__name__)
 SEASON_MONTHS = {1, 4, 7, 10}
+MAGNET_BUDGET = 1500  # Telegram caps a message at 4096 chars; dmhy magnets carry up to ~14k of trackers
+
+
+def _short_magnet(link: str, budget: int = MAGNET_BUDGET) -> str:
+    """Keep the infohash and name, then as many trackers as fit in `budget` characters."""
+    if len(link) <= budget:
+        return link
+    head, rest = [], []
+    for part in link.removeprefix("magnet:?").split("&"):
+        (rest if part.startswith("tr=") else head).append(part)
+    out = "magnet:?" + "&".join(head)
+    if len(out) > budget:  # absurdly long name: the infohash alone still works
+        out = "magnet:?" + "&".join(p for p in head if p.startswith("xt="))
+    for tr in rest:
+        if len(out) + 1 + len(tr) > budget:
+            break
+        out += "&" + tr
+    return out
 
 HELP = (
     "airlark 追番机器人\n\n"
@@ -81,7 +100,7 @@ class Airlark:
             f"来源：{r.source} · {when}",
         ]
         if r.link.startswith("magnet:"):
-            lines.append(f"<code>{html.escape(r.link)}</code>")
+            lines.append(f"<code>{html.escape(_short_magnet(r.link))}</code>")
             if r.page and r.page.endswith(".torrent"):
                 lines.append(f'<a href="{html.escape(r.page)}">种子</a>')
         else:
@@ -91,17 +110,30 @@ class Airlark:
         return "\n".join(lines)
 
     async def _push(self, app: Application, matches: list[Match]) -> int:
-        n, shows = 0, set()
+        n, shows, failed = 0, set(), []
         for m in sorted(matches, key=lambda m: m.release.published):
             if self.db.is_pushed(m.release.key):
                 continue
             sub = self.db.subscription(m.bangumi_id)
             name = sub["name"] if sub else m.bangumi_id
-            await self._send(app, self._fmt_release(m, name))
+            try:
+                await self._send(app, self._fmt_release(m, name))
+            except TelegramError as e:
+                # One bad message must not drop the rest; unmarked, it is retried next check.
+                log.warning("push failed for %r: %r", m.release.title, e)
+                failed.append((m.release.title, e))
+                continue
             self.db.mark_pushed(m.release.key, m.bangumi_id, m.release.title)
             n += 1
             shows.add(m.bangumi_id)
         await self._finish_movies(app, shows)
+        if failed:
+            lines = [f"有 {len(failed)} 条没推送成功，下次检查会重试："]
+            lines += [f"· {html.escape(t)}：{html.escape(repr(e))[:200]}" for t, e in failed[:10]]
+            try:
+                await self._send(app, "\n".join(lines)[:4000])
+            except TelegramError as e:
+                log.warning("could not report push failures: %r", e)
         return n
 
     async def _finish_movies(self, app: Application, shows: set[str]) -> None:
@@ -381,6 +413,14 @@ class Airlark:
         return app
 
     async def on_error(self, update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-        log.exception("handler error", exc_info=ctx.error)
+        err = ctx.error
+        if update is None and isinstance(err, NetworkError) and not isinstance(err, BadRequest):
+            # Polling hiccup (connection reset, Telegram 502): the library retries by itself.
+            log.warning("transient network error while polling: %r", err)
+            return
+        log.exception("handler error", exc_info=err)
         if self.cfg.owner_chat_id is not None:
-            await self._send(ctx.application, f"出错了：{html.escape(repr(ctx.error))[:500]}")
+            try:
+                await self._send(ctx.application, f"出错了：{html.escape(repr(err))[:500]}")
+            except TelegramError as e:
+                log.warning("could not report error to owner: %r", e)
