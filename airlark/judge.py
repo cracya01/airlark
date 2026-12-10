@@ -1,10 +1,16 @@
 """Ask TypeSafe Jev which releases belong to which subscription.
 
-One System One request per batch of releases. The state carries the subscription
-list and the release titles; for every release three questions are asked:
-  <rid>_show  choice  which subscription it is (or "none")
-  <rid>_zh    noul    it has Chinese subtitles (Simplified or Traditional)
-  <rid>_req_s<id> noul it meets subscription <id>'s requirement (only for subscriptions that have one)
+Three kinds of System One requests, each carrying only what its judgement needs:
+  show  choice  which subscribed show a release is (or "none"). Asked only for releases from
+                the general feeds (ANi, dmhy); a release from a show's own Mikan feed is known.
+                State: the release titles, plus each show's name and two Mikan titles as
+                examples of how the show is written.
+  zh    noul    it has Chinese subtitles. Asked only for releases that belong to a subscribed
+                show. State: those release titles.
+  req   noul    it meets its show's requirement. Asked only for a show that has one, one
+                request per show, for its releases that passed `zh`. State: the show's name,
+                the requirement, the releases to judge, and other recent titles from the
+                show's Mikan feed for contrast (a bare title alone scored near 0.5 either way).
 API reference: https://docs.typesafe.ai/api/system-one.md
 """
 
@@ -14,6 +20,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 
 import httpx
 
@@ -33,40 +40,38 @@ class Match:
     p_req: float
 
 
-def _subs_state(subs: list[dict]) -> dict:
-    out = {}
-    for s in subs:
-        out[f"s{s['bangumi_id']}"] = {
-            "番名": s["name"],
-            "用户要求": s["requirement"] or "无",
-            "这部番在蜜柑上的发布标题示例": s["sample_titles"][:6],
-        }
+SHOW_EXAMPLES = 2   # Mikan titles per show in the `show` state
+REQ_REFERENCES = 20  # recent Mikan titles per show in the `req` state
+
+
+def _distinct(titles: list[str], n: int) -> list[str]:
+    """Up to n titles, skipping near-copies (the same release in Simplified and Traditional)."""
+    out: list[str] = []
+    for t in titles:
+        if all(SequenceMatcher(None, t, o).ratio() < 0.85 for o in out):
+            out.append(t)
+            if len(out) == n:
+                break
     return out
 
 
-def _questions(rids: list[str], subs: list[dict]) -> dict:
+def _shows_state(subs: list[dict]) -> dict:
+    return {f"s{s['bangumi_id']}": {"番名": s["name"], "标题示例": _distinct(s["sample_titles"], SHOW_EXAMPLES)}
+            for s in subs}
+
+
+def _show_q(rid: str, subs: list[dict]) -> dict:
     criteria = {f"s{s['bangumi_id']}": s["name"] for s in subs}
-    criteria[NONE] = "不是订阅列表里任何一部番的资源"
-    q = {}
-    for rid in rids:
-        q[f"{rid}_show"] = {
-            "type": "choice",
-            "instructions": f"`资源.{rid}` 是 `订阅` 里哪一部番的资源？标题可能是简体、繁体、日文、英文或罗马音。",
-            "criteria": criteria,
-        }
-        q[f"{rid}_zh"] = {
-            "type": "noul",
-            "instructions": f"`资源.{rid}` 带中文字幕（简体或繁体都算）。",
-        }
-        # One requirement question per subscription that has one, with the text spelled out:
-        # asking Jev to first look up "the requirement of whichever show this is" scored poorly.
-        for s in subs:
-            if s["requirement"]:
-                q[f"{rid}_req_s{s['bangumi_id']}"] = {
-                    "type": "noul",
-                    "instructions": f"`资源.{rid}` 满足这个要求：{s['requirement']}",
-                }
-    return q
+    criteria[NONE] = "以上都不是"
+    return {"type": "choice", "instructions": f"`资源.{rid}` 是 `订阅` 里的哪部番", "criteria": criteria}
+
+
+def _zh_q(rid: str) -> dict:
+    return {"type": "noul", "instructions": f"`资源.{rid}` 带中文字幕（简体或繁体）"}
+
+
+def _req_q(rid: str) -> dict:
+    return {"type": "noul", "instructions": f"`资源.{rid}` 满足 `要求`"}
 
 
 def _batches(releases: list[Release], subs_state: dict, budget: int, max_items: int) -> list[list[Release]]:
@@ -110,34 +115,68 @@ class Judge:
             return r.json()
         raise RuntimeError("Jev still rate limited after retries")
 
-    async def match(self, releases: list[Release], subs: list[dict]) -> list[Match]:
+    async def _ask(self, state: dict, questions: dict, what: str) -> dict:
+        data = await self._post({"model": self.model, "state": state, "questions": questions})
+        log.info("Jev %s: %d questions, usage %s", what, len(questions), data.get("usage"))
+        return data["answers"]
+
+    def _chunks(self, items: list) -> list[list]:
+        return [items[i:i + self.batch_size] for i in range(0, len(items), self.batch_size)]
+
+    async def match(self, releases: list[Release], subs: list[dict],
+                    known: dict[str, str] | None = None,
+                    refs: dict[str, list[str]] | None = None) -> list[Match]:
+        """`known`: release key -> bangumi_id, for releases from that show's own Mikan feed.
+        `refs`: bangumi_id -> titles from that show's Mikan feed, newest first, used as
+        contrast for the requirement question."""
         if not releases or not subs:
             return []
-        subs_state = _subs_state(subs)
-        matches: list[Match] = []
-        for batch in _batches(releases, subs_state, self.char_budget, self.batch_size):
-            rids = [f"r{i}" for i in range(len(batch))]
-            body = {
-                "model": self.model,
-                "state": {
-                    "订阅": subs_state,
-                    "资源": {rid: r.title for rid, r in zip(rids, batch)},
-                },
-                "questions": _questions(rids, subs),
-            }
-            data = await self._post(body)
-            log.info("Jev batch of %d releases, usage %s", len(batch), data.get("usage"))
-            ans = data["answers"]
-            for rid, rel in zip(rids, batch):
-                show = ans[f"{rid}_show"]
-                if show["choice"] == NONE:
-                    continue
-                p_show = show["probabilities"][show["choice"]]
-                p_zh = ans[f"{rid}_zh"]["noul"]
-                req = ans.get(f"{rid}_req_{show['choice']}")
-                p_req = req["noul"] if req else 1.0
-                if p_zh >= self.threshold and p_req >= self.threshold:
-                    matches.append(Match(rel, show["choice"][1:], p_show, p_zh, p_req))
+        known, refs = known or {}, refs or {}
+        by_bid = {s["bangumi_id"]: s for s in subs}
+        placed: list[tuple[Release, str, float]] = [
+            (r, known[r.key], 1.0) for r in releases if r.key in known]
+
+        # 1. show: only for releases from the general feeds.
+        unknown = [r for r in releases if r.key not in known]
+        if unknown:
+            shows = _shows_state(subs)
+            for batch in _batches(unknown, shows, self.char_budget, self.batch_size):
+                rids = [f"r{i}" for i in range(len(batch))]
+                ans = await self._ask({"订阅": shows, "资源": {rid: r.title for rid, r in zip(rids, batch)}},
+                                      {rid: _show_q(rid, subs) for rid in rids}, "show")
+                for rid, rel in zip(rids, batch):
+                    choice = ans[rid]["choice"]
+                    if choice != NONE:
+                        placed.append((rel, choice[1:], ans[rid]["probabilities"][choice]))
+
+        # 2. zh: only for releases that belong to a subscribed show.
+        passed: list[tuple[Release, str, float, float]] = []
+        for chunk in self._chunks(placed):
+            rids = [f"r{i}" for i in range(len(chunk))]
+            ans = await self._ask({"资源": {rid: it[0].title for rid, it in zip(rids, chunk)}},
+                                  {rid: _zh_q(rid) for rid in rids}, "zh")
+            for rid, (rel, bid, p_show) in zip(rids, chunk):
+                if ans[rid]["noul"] >= self.threshold:
+                    passed.append((rel, bid, p_show, ans[rid]["noul"]))
+
+        # 3. req: per show that has a requirement, with that show's other titles for contrast.
+        matches = [Match(rel, bid, p_show, p_zh, 1.0)
+                   for rel, bid, p_show, p_zh in passed if not by_bid[bid]["requirement"]]
+        for bid, sub in by_bid.items():
+            todo = [it for it in passed if it[1] == bid and sub["requirement"]]
+            if not todo:
+                continue
+            judged = {it[0].title for it in todo}
+            ref = [t for t in dict.fromkeys(refs.get(bid, [])) if t not in judged][:REQ_REFERENCES]
+            for chunk in self._chunks(todo):
+                rids = [f"r{i}" for i in range(len(chunk))]
+                state = {"番名": sub["name"], "要求": sub["requirement"],
+                         "资源": {rid: it[0].title for rid, it in zip(rids, chunk)},
+                         "这部番的其他发布标题": ref}
+                ans = await self._ask(state, {rid: _req_q(rid) for rid in rids}, f"req {sub['name']}")
+                for rid, (rel, _, p_show, p_zh) in zip(rids, chunk):
+                    if ans[rid]["noul"] >= self.threshold:
+                        matches.append(Match(rel, bid, p_show, p_zh, ans[rid]["noul"]))
         return matches
 
     async def close(self) -> None:

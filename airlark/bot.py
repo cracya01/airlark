@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
+import json
 import logging
 import time
 from datetime import datetime, time as dtime, timedelta, timezone
@@ -29,6 +31,12 @@ from .judge import Judge, Match
 log = logging.getLogger(__name__)
 SEASON_MONTHS = {1, 4, 7, 10}
 MAGNET_BUDGET = 1500  # Telegram caps a message at 4096 chars; dmhy magnets carry up to ~14k of trackers
+
+
+def _judge_ctx(subs: list[dict]) -> str:
+    """Fingerprint of what Jev judges against: the active shows and their requirements."""
+    data = sorted((s["bangumi_id"], s["name"], s["requirement"] or "") for s in subs)
+    return hashlib.sha1(json.dumps(data, ensure_ascii=False).encode()).hexdigest()
 
 
 def _short_magnet(link: str, budget: int = MAGNET_BUDGET) -> str:
@@ -153,27 +161,45 @@ class Airlark:
             if not subs:
                 return "还没有订阅。"
             since = datetime.now(timezone.utc) - timedelta(hours=self.cfg.lookback_hours)
-            tasks = {
-                "ANi": sources.fetch_ani(self.http, self.cfg.ani_rss),
-                "动漫花园": sources.fetch_dmhy(self.http, self.cfg.dmhy_rss),
-            }
+            # Each show's own Mikan feed goes first, so a release found there too keeps its
+            # known show and Jev is not asked which show it is.
+            tasks, feed_bid = {}, {}
             for s in subs:
-                tasks[f"蜜柑:{s['name']}"] = sources.fetch_mikan_bangumi_rss(
-                    self.http, self.cfg.mikan_base, s["bangumi_id"])
+                label = f"蜜柑:{s['name']}"
+                feed_bid[label] = s["bangumi_id"]
+                tasks[label] = sources.fetch_mikan_bangumi_rss(self.http, self.cfg.mikan_base, s["bangumi_id"])
+            tasks["ANi"] = sources.fetch_ani(self.http, self.cfg.ani_rss)
+            tasks["动漫花园"] = sources.fetch_dmhy(self.http, self.cfg.dmhy_rss)
             results = await asyncio.gather(*tasks.values(), return_exceptions=True)
-            releases, failed, seen = [], [], set()
+            # Releases Jev already judged under the same subscriptions and requirements are skipped;
+            # any change to those makes them judged again once.
+            ctx = _judge_ctx(subs)
+            judged = self.db.judged_keys(ctx)
+            releases, known, refs, failed, seen, skipped = [], {}, {}, [], set(), 0
             for label, res in zip(tasks, results):
                 if isinstance(res, Exception):
                     log.warning("source %s failed: %r", label, res)
                     failed.append(label)
                     continue
+                if label in feed_bid:  # the show's whole feed: contrast for its requirement
+                    refs[feed_bid[label]] = [r.title for r in res]
                 for r in res:
-                    if r.published >= since and r.key not in seen and not self.db.is_pushed(r.key):
-                        seen.add(r.key)
-                        releases.append(r)
-            matches = await self.judge.match(releases, subs)
+                    if r.published < since or r.key in seen or self.db.is_pushed(r.key):
+                        continue
+                    seen.add(r.key)
+                    if r.key in judged:
+                        skipped += 1
+                        continue
+                    releases.append(r)
+                    if label in feed_bid:
+                        known[r.key] = feed_bid[label]
+            matches = await self.judge.match(releases, subs, known, refs)
+            hit = {m.release.key for m in matches}
+            self.db.mark_judged([r.key for r in releases if r.key not in hit], ctx)
+            self.db.prune_judged(int(time.time()) - (self.cfg.lookback_hours + 24) * 3600)
             pushed = await self._push(app, matches)
-            note = f"检查完成：最近 {self.cfg.lookback_hours} 小时 {len(releases)} 条新资源，推送 {pushed} 条。"
+            note = (f"检查完成：最近 {self.cfg.lookback_hours} 小时 {len(releases)} 条新资源"
+                    f"（另有 {skipped} 条之前已判定过），推送 {pushed} 条。")
             if failed:
                 note += "\n抓取失败：" + "、".join(failed)
             return note
@@ -384,10 +410,11 @@ class Airlark:
         if not sub:
             return
         async with self.lock:
-            rel = await sources.fetch_mikan_bangumi_rss(self.http, self.cfg.mikan_base, bid)
-            rel = [r for r in rel if not self.db.is_pushed(r.key)]
+            feed = await sources.fetch_mikan_bangumi_rss(self.http, self.cfg.mikan_base, bid)
+            rel = [r for r in feed if not self.db.is_pushed(r.key)]
             await self._send(app, f"正在补发 {html.escape(sub['name'])}：蜜柑上有 {len(rel)} 条未推送的资源，交给 Jev 筛选……")
-            matches = await self.judge.match(rel, [sub])
+            matches = await self.judge.match(rel, [sub], {r.key: bid for r in rel},
+                                             {bid: [r.title for r in feed]})
             n = await self._push(app, matches)
             await self._send(app, f"{html.escape(sub['name'])} 补发完成，推送 {n} 条。")
 

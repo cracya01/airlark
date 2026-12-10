@@ -33,6 +33,12 @@ CREATE TABLE IF NOT EXISTS prompt (
     message_id INTEGER PRIMARY KEY,
     bangumi_id TEXT NOT NULL
 );
+-- Releases Jev already judged as not worth pushing, under the subscription set `ctx`.
+CREATE TABLE IF NOT EXISTS judged (
+    key        TEXT PRIMARY KEY,
+    ctx        TEXT NOT NULL,
+    judged_at  INTEGER NOT NULL
+);
 """
 
 
@@ -147,6 +153,20 @@ class DB:
             "INSERT OR IGNORE INTO pushed(key, bangumi_id, title, pushed_at) VALUES(?,?,?,?)",
             (key, bangumi_id, title, int(time.time())),
         )
+        self.conn.commit()
+
+    # --- releases already judged as no match --------------------------------
+    def judged_keys(self, ctx: str) -> set[str]:
+        return {r["key"] for r in self.conn.execute("SELECT key FROM judged WHERE ctx=?", (ctx,))}
+
+    def mark_judged(self, keys: list[str], ctx: str) -> None:
+        now = int(time.time())
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO judged(key, ctx, judged_at) VALUES(?,?,?)", [(k, ctx, now) for k in keys])
+        self.conn.commit()
+
+    def prune_judged(self, before: int) -> None:
+        self.conn.execute("DELETE FROM judged WHERE judged_at < ?", (before,))
         self.conn.commit()
 
     # --- "reply to set requirement" prompts ---------------------------------
